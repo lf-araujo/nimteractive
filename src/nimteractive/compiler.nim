@@ -31,17 +31,28 @@ proc procsSo*(key: string): string =
 proc procsSource*(key: string): string =
   sessionCacheDir(key) / "procs.nim"
 
-proc nimStdlibPathRuntime*(): string =
-  ## Discover stdlib path at runtime via `nim dump`.
-  let (output, code) = execCmdEx("nim dump --dump.format:json . 2>/dev/null")
-  if code == 0:
-    # parse "libpath" from JSON output
-    for line in output.splitLines:
-      let l = line.strip()
-      if "\"libpath\"" in l:
-        let start = l.find(':') + 1
-        result = l[start..^1].strip().strip(chars = {'"', ','})
-        if result.len > 0: return
-  # fallback: derive from nim executable location
-  let (nimExe, _) = execCmdEx("which nim")
-  result = nimExe.strip().parentDir.parentDir / "lib"
+proc tmpDir*(key: string): string =
+  sessionCacheDir(key) / "tmp"
+
+proc nimcacheDir*(key: string): string =
+  sessionCacheDir(key) / "nimcache"
+
+proc compileToLib*(key: string; source: string; tag: string): tuple[soPath: string, err: string] =
+  ## Compile `source` for real (not NimScript) into a shared library, reusing
+  ## a persistent nimcache dir keyed by `key` so heavy imports (datamancer,
+  ## arraymancer, ...) only pay generic instantiation / C compilation once.
+  ## `tag` must be unique per call site (caller's job) to avoid clobbering
+  ## concurrent/retry compiles sharing the same cache dir.
+  let dir = tmpDir(key)
+  createDir(dir)
+  createDir(nimcacheDir(key))
+  let srcPath = dir / (tag & ".nim")
+  let soPath = dir / (tag & ".so")
+  writeFile(srcPath, source)
+  let cmd = "nim c --app:lib -d:release --hints:off --warnings:off " &
+            "--nimcache:" & quoteShell(nimcacheDir(key)) & " " &
+            "-o:" & quoteShell(soPath) & " " & quoteShell(srcPath)
+  let (output, code) = execCmdEx(cmd)
+  if code != 0:
+    return ("", output)
+  result = (soPath, "")

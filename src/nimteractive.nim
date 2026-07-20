@@ -9,14 +9,13 @@
 ## State persists across evals. Changing procs clears history (expected).
 ## Changing imports resets everything (module graph rebuilt).
 
-import std/[times, strutils, sequtils]
+import std/[times, strutils]
 import nimteractive/[protocol, session]
 
 proc handlePrecompile(req: Request) =
   send Response(id: req.id, kind: rkCompiling)
   let t0 = epochTime()
-  let code = req.imports.mapIt("import " & it).join("\n")
-  let (_, err) = gSession.setImports(code)
+  let (_, err) = gSession.setImports(req.imports)
   let elapsed = int((epochTime() - t0) * 1000)
   if err != "":
     send Response(id: req.id, kind: rkError, msg: err)

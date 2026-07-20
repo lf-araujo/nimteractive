@@ -1,0 +1,109 @@
+#+title: nimteractive smoke test
+#+property: header-args:nim :session smoke
+
+Regression fixture for the compile+dlopen eval engine (see ../DESIGN.md).
+Run each block in order with =C-c C-c=, or =org-babel-execute-buffer=.
+Expected output is noted above each block.
+
+* Precompile
+
+Warms the session's shared nimcache. First run: several seconds. Re-running
+after a cache hit should be much faster.
+
+#+begin_src nim :precompile t
+import std/strutils
+#+end_src
+
+#+RESULTS:
+
+* FFI proof
+
+NimScript (the old VM-based eval engine) cannot resolve C imports at all —
+this is the direct proof the fix works: real =nim c= compiles this fine.
+Expected output: =pid=<some number>=.
+
+#+begin_src nim
+proc c_getpid(): cint {.importc: "getpid", header: "<unistd.h>".}
+echo "pid=", c_getpid()
+#+end_src
+
+#+RESULTS:
+: pid=5643
+
+* Cross-block state
+
+Two blocks; the second reads a variable bound in the first. Expected output
+of the second block: =43=.
+
+#+begin_src nim
+let sessionX = 42
+#+end_src
+
+#+RESULTS:
+
+#+begin_src nim
+echo sessionX + 1
+#+end_src
+
+#+RESULTS:
+: 43
+
+* Bare expression (retry-with-echo)
+
+An expression with no side effect at statement level fails to compile
+as-is ("... has to be used"); =evalBlock= retries wrapped in =echo=.
+Expected output: =2=.
+
+#+begin_src nim
+1 + 1
+#+end_src
+
+#+RESULTS:
+: 2
+
+* fastsem (external binary, shelled out via osproc)
+
+fastsem (https://github.com/lf-araujo/fastsemR, installed at
+=~/.nimble/bin/fastsem=) is a standalone SEM-estimator CLI, not a Nim
+library — there's nothing to =import=. This proves eval blocks can shell
+out to it: generate a synthetic single-factor CFA dataset with a fixed
+seed, write a lavaan-style =.sem= model, run fastsem against it, and
+print the fit statistics and loadings. Expected output: chi-square
+~1.68, p-value 1.0000, and loadings for eta->x2/eta->x3 both close to
+1.0 (seeded RNG makes this reproducible).
+
+#+begin_src nim
+import std/[random, os, osproc, strformat, strutils]
+
+randomize(42)
+var lines = @["x1,x2,x3"]
+for i in 0..<200:
+  let eta = gauss()
+  lines.add(&"{eta + gauss(0.0, 0.3)},{eta + gauss(0.0, 0.3)},{eta + gauss(0.0, 0.3)}")
+let csvPath = getTempDir() / "fastsem_smoke.csv"
+writeFile(csvPath, lines.join("\n") & "\n")
+
+let modelPath = getTempDir() / "fastsem_smoke.sem"
+writeFile(modelPath, &"""# {csvPath}
+# vartype: direct
+eta =~ 1*x1 + x2 + x3
+eta ~~ eta
+x1 ~~ x1
+x2 ~~ x2
+x3 ~~ x3
+""")
+
+let (output, code) = execCmdEx("fastsem < " & quoteShell(modelPath))
+doAssert code == 0, output
+for line in output.splitLines:
+  if "Chi-square" in line or "p-value" in line or "eta->x" in line:
+    echo line.strip()
+#+end_src
+
+#+RESULTS:
+: Chi-square         :         1.6771
+: p-value            :         1.0000
+: 0  eta->x2                       0.969217    0.028061    34.540  loading/path
+: 1  eta->x3                       0.984763    0.028466    34.595  loading/path
+: 0  eta->x2                     0.961313    0.007100  loading/path
+: 1  eta->x3                     0.961568    0.007074  loading/path

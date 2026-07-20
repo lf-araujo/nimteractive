@@ -1,73 +1,55 @@
-## VM session: persistent Interpreter with growing script buffer.
+## Session: growing script buffer, replayed through a real compiler each eval.
 ##
-## Error handling: msgs.nim calls quit(1) via two paths:
-##   1. fatalMsgs                      → line 432-433
-##   2. eh == doAbort AND cmd != cmdIdeTools → line 446-447
-## Both are bypassed when conf.cmd == cmdIdeTools (msgs.nim:432,446).
-## Setting conf.cmd = cmdIdeTools inside the error hook prevents both.
-## conf.errorMax = high(int) is belt-and-suspenders for the errorMax path.
-## After the hook fires, evalScript returns normally; we recreate the
-## interpreter to clear its partial state before the next eval.
+## Every eval re-runs imports+procs+history+newCode as one program: write it
+## to a .nim file, `nim c --app:lib` it against a persistent nimcache dir
+## (keyed by imports/nim-version/lockfile, see compiler.nim), dlopen the
+## resulting .so, call its exported NimMain (which executes the module's
+## top-level statements — that's where all the work and stdout happen),
+## then dlclose immediately. Nothing needs to survive across the .so
+## boundary since each replay is self-contained, so unlike a persistent
+## plugin architecture there is no reason to leak the library.
+##
+## This replaces an earlier NimScript-VM-based implementation. NimScript is
+## an AST interpreter with no FFI, so it could never import datamancer/
+## arraymancer/fastsem-style packages that lean on C interop or dynlib
+## bindings — the actual reason interactive use never worked.
 
-import compiler/[nimeval, llstream, lineinfos, options]
-import std/[os, posix, strutils]
+import std/[dynlib, os, posix, strutils, sequtils]
+import ./compiler
 
 type
   Session* = ref object
-    intr*: Interpreter
-    searchPaths: seq[string]
+    key: string
+    blockCounter: int
     imports: string
     procs: string
     history: string
     outputBaseline: int
 
 var gSession*: Session
-var gEvalError {.threadvar.}: string
 
-proc nimStdlibPath*(): string =
-  result = findNimStdLibCompileTime()
-
-proc makeInterpreter(searchPaths: seq[string]): Interpreter =
-  result = createInterpreter("session.nims", searchPaths)
-  result.registerErrorHook(
-    proc(config: ConfigRef; info: TLineInfo; msg: string; sev: Severity) {.gcsafe.} =
-      # config.m.errorOutputs == {} when inside a compiles() context
-      # (semexprs.nim sets it to {} to silence probe errors).
-      # Ignore those — they are expected "does this compile?" failures.
-      if sev == Severity.Error and gEvalError == "" and
-          config.m.errorOutputs != {}:
-        config.cmd = cmdIdeTools   # msgs.nim:446 — skips doAbort quit
-        config.errorMax = high(int) # msgs.nim:445 — skips errorMax quit
-        gEvalError = msg
-        # msgs.nim:632 — internalErrorImpl returns early when
-        # cmd==cmdIdeTools AND structuredErrorHook==nil,
-        # preventing errInternal from calling quit even for fatal msgs.
-        config.structuredErrorHook = nil)
-
-proc nimblePkgPaths(): seq[string] =
-  for base in [expandTilde("~/.nimble/pkgs2"), expandTilde("~/.nimble/pkgs")]:
-    if dirExists(base):
-      for kind, path in walkDir(base):
-        if kind == pcDir:
-          result.add(path)
-      return
-
-proc newSession*(extraPaths: seq[string] = @[]): Session =
+proc newSession*(): Session =
   result = Session()
-  let stdlib = nimStdlibPath()
-  result.searchPaths = @[stdlib, stdlib / "pure", stdlib / "core"] &
-                       nimblePkgPaths() & extraPaths
-  result.intr = makeInterpreter(result.searchPaths)
 
-proc initGlobalSession*(extraPaths: seq[string] = @[]) =
-  gSession = newSession(extraPaths)
+proc initGlobalSession*() =
+  gSession = newSession()
 
 proc fullScript(s: Session): string =
   result = s.imports
   if s.procs != "": result &= "\n" & s.procs
   if s.history != "": result &= "\n" & s.history
 
-proc evalRaw(s: Session, script: string): tuple[stdout: string, err: string] =
+proc nextTag(s: Session; suffix: string = ""): string =
+  inc s.blockCounter
+  result = "block_" & $s.blockCounter
+  if suffix != "": result &= "_" & suffix
+
+proc runLib(soPath: string): tuple[stdout: string, err: string] =
+  ## dlopen `soPath`. Nim's `--app:lib` output registers NimMain as a POSIX
+  ## constructor (NIM_POSIX_INIT), so it runs automatically as part of
+  ## dlopen itself — that's where top-level statements execute and stdout
+  ## comes from. Calling NimMain again by hand would just re-run everything
+  ## a second time, so we don't. dlclose immediately after.
   var pipefd: array[2, cint]
   if pipe(pipefd) != 0:
     return ("", "pipe() failed")
@@ -76,12 +58,12 @@ proc evalRaw(s: Session, script: string): tuple[stdout: string, err: string] =
   discard dup2(pipefd[1], STDOUT_FILENO)
   discard close(pipefd[1])
 
-  gEvalError = ""
-  try:
-    s.intr.evalScript(llStreamOpen(script))
-  except:
-    if gEvalError == "":
-      gEvalError = getCurrentExceptionMsg()
+  var runErr = ""
+  let lib = loadLib(soPath)
+  if lib == nil:
+    runErr = "could not dlopen " & soPath
+  else:
+    unloadLib(lib)
 
   stdout.flushFile()
   discard dup2(savedOut, STDOUT_FILENO)
@@ -92,23 +74,62 @@ proc evalRaw(s: Session, script: string): tuple[stdout: string, err: string] =
   discard close(pipefd[0])
 
   let captured = if n > 0: buf[0..<n] else: ""
-  if gEvalError != "":
-    # Interpreter is in a partial/tainted state after an error; rebuild it.
-    s.intr = makeInterpreter(s.searchPaths)
-  result = (captured.strip(leading = false), gEvalError)
+  result = (captured.strip(leading = false), runErr)
 
-proc setImports*(s: Session; code: string): tuple[stdout: string, err: string] =
-  s.imports = code
+proc evalRaw(s: Session, script: string, tag: string): tuple[stdout: string, err: string] =
+  let (soPath, compileErr) = compiler.compileToLib(s.key, script, tag)
+  if compileErr != "":
+    return ("", compileErr)
+  result = runLib(soPath)
+  removeFile(soPath)
+  removeFile(s.key.tmpDir / (tag & ".nim"))
+
+const RuntimeErrorMarker = "\x01NIMTERACTIVE_RUNTIME_ERROR\x01"
+
+proc wrapGuarded(code: string): string =
+  ## Bare `except:` does NOT catch Defect-derived exceptions (AssertionDefect,
+  ## IndexDefect, ...) — those propagate out of NimMain uncaught and abort the
+  ## whole host process (confirmed: `doAssert false` inside an eval block
+  ## kills the entire nimteractive server, not just that eval). `except
+  ## Defect:` does catch them, so the block runs inside this guard.
+  ## `import`/`from` lines have to stay outside the try (Nim only allows
+  ## them at top level), so they're hoisted out rather than indented.
+  var imports, body: seq[string]
+  for line in code.splitLines:
+    let s = line.strip()
+    if s.startsWith("import ") or s.startsWith("import\t") or s.startsWith("from "):
+      imports.add(line)
+    else:
+      body.add(line)
+  result = ""
+  if imports.len > 0:
+    result &= imports.join("\n") & "\n"
+  result &= "try:\n" & indent(body.join("\n"), 2) &
+    "\nexcept CatchableError, Defect:\n" &
+    "  echo \"" & RuntimeErrorMarker & "\", getCurrentExceptionMsg()"
+
+proc runGuarded(s: Session; prefix: string; code: string; tag: string): tuple[stdout: string, err: string] =
+  let (full, err) = s.evalRaw(prefix & "\n" & wrapGuarded(code), tag)
+  if err != "":
+    return ("", err)
+  let idx = full.find(RuntimeErrorMarker)
+  if idx >= 0:
+    return ("", full[idx + RuntimeErrorMarker.len ..^ 1].strip())
+  result = (full, "")
+
+proc setImports*(s: Session; imports: seq[string]): tuple[stdout: string, err: string] =
+  s.imports = imports.mapIt("import " & it).join("\n")
   s.procs = ""
   s.history = ""
   s.outputBaseline = 0
-  result = s.evalRaw(s.imports)
+  s.key = compiler.cacheKey(imports)
+  result = s.evalRaw(s.imports, s.nextTag())
 
 proc setProcs*(s: Session; code: string): tuple[stdout: string, err: string] =
   s.procs = code
   s.history = ""
   s.outputBaseline = 0
-  result = s.evalRaw(s.imports & "\n" & s.procs)
+  result = s.evalRaw(s.imports & "\n" & s.procs, s.nextTag())
 
 proc deltaOut(s: Session; full: string): string =
   if full.len > s.outputBaseline: full[s.outputBaseline..^1].strip()
@@ -122,7 +143,7 @@ proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
 
   # Attempt 1: as-is
   block:
-    let (full, err) = s.evalRaw(s.fullScript() & "\n" & trimmed)
+    let (full, err) = s.runGuarded(s.fullScript(), trimmed, s.nextTag())
     if err == "":
       s.history &= "\n" & trimmed
       let newOut = s.deltaOut(full)
@@ -134,7 +155,7 @@ proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
   # Attempt 2: wrap in echo — shows the value like a proper REPL
   block:
     let echoCode = "echo " & trimmed
-    let (full, err) = s.evalRaw(s.fullScript() & "\n" & echoCode)
+    let (full, err) = s.runGuarded(s.fullScript(), echoCode, s.nextTag("echo"))
     if err == "":
       s.history &= "\n" & echoCode
       let newOut = s.deltaOut(full)
@@ -144,7 +165,7 @@ proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
   # Attempt 3: discard — for types with no $ operator
   block:
     let discardCode = "discard " & trimmed
-    let (full, err) = s.evalRaw(s.fullScript() & "\n" & discardCode)
+    let (full, err) = s.runGuarded(s.fullScript(), discardCode, s.nextTag("discard"))
     if err == "":
       s.history &= "\n" & discardCode
       let newOut = s.deltaOut(full)
@@ -155,7 +176,6 @@ proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
   result = ("", "error: " & trimmed)
 
 proc resetSession*(s: Session) =
-  s.intr = makeInterpreter(s.searchPaths)
   s.imports = ""
   s.procs = ""
   s.history = ""

@@ -6,36 +6,31 @@ A persistent warm Nim session for interactive use from Emacs org-babel and Jupyt
 
 Nim is fast — but cold-starting a script that imports `datamancer` or `arraymancer` means paying generic instantiation and macro expansion costs on every single run. Interactive data exploration becomes painful when each tweak takes seconds to compile.
 
-nimteractive solves this with a three-layer architecture that compiles your imports once and keeps the session alive.
+nimteractive solves this by keeping a session's growing script (imports + procs + history) warm against a persistent, shared Nim build cache, so only the newest block's delta needs to be recompiled.
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  CORE  (stable, compiled binary)                            │
-│  imports datamancer, fastsem, arraymancer, ...              │
-│  compiled once, cached by hash(imports + nim version)       │
-│  recompiled only when the :precompile chunk changes         │
-└────────────────────────┬────────────────────────────────────┘
-                         │ dlopen
-┌────────────────────────▼────────────────────────────────────┐
-│  PROCS  (hot-reloaded shared library)                       │
-│  user-defined procs that call into core                     │
-│  compiled to .so on save, swapped live via dlopen/dlsym     │
-│  VM function pointers updated; no restart needed            │
-└────────────────────────┬────────────────────────────────────┘
-                         │ call
-┌────────────────────────▼────────────────────────────────────┐
-│  EVAL  (interactive blocks)                                 │
-│  arbitrary expressions sent block by block                  │
-│  calls into core symbols and hot-reloaded procs             │
-│  AST-walk cost only (no imports, no generic instantiation)  │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│  SESSION  (imports + procs + history, replayed on every eval)    │
+│                                                                    │
+│  Each eval block appends to history and is compiled for real:    │
+│    write .nim → `nim c --app:lib` against a persistent nimcache  │
+│    (keyed by sha256(imports | nim version | nimble.lock)) →      │
+│    dlopen the .so (its NimMain runs as a POSIX constructor,      │
+│    executing all top-level statements and producing stdout) →    │
+│    dlclose immediately                                           │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
-- **Core** — built once, cached by `sha256(imports | nim_version | nimble.lock)`. Survives Emacs restarts.
-- **Procs** — recompiled to a `.so` and hot-swapped via `dlopen` each time you re-execute the `:procs t` block. No session restart needed.
-- **Eval** — instant. Expressions are sent to the running VM; no imports, no generics, just execution.
+Because the whole script (imports+procs+history+new code) compiles and
+runs as one program each time, cross-block `let`/`var` state works
+naturally — no VM, no typed value store, no cross-library ABI. The
+trade-off: eval pays a real compile+link, not an instant VM step —
+sub-second once the nimcache is warm for your imports, not zero.
+`:precompile` blocks front-load the expensive part (datamancer/
+arraymancer-style generic instantiation and C compilation) once;
+regular eval blocks only pay for their own delta.
 
 ## Installation
 
@@ -86,7 +81,7 @@ import strutils
 
 Output: `[session ready — 4200ms]` on first run, `[session ready — 80ms, cached]` thereafter.
 
-**2. Procs** — define reusable procedures. Re-execute to hot-reload without restarting.
+**2. Procs** — define reusable procedures. Re-execute to redefine (this clears accumulated eval history, same as re-running `:precompile`).
 
 ```org
 #+begin_src nim :session analysis :procs t
@@ -172,11 +167,10 @@ Cache key: `sha256(sorted_imports | nim_version | nimble.lock)`
 
 Stored under `~/.cache/nimteractive/<hash>/`:
 
-| File | Contents |
+| Path | Contents |
 |------|----------|
-| `host` | compiled core binary |
-| `host.nim` | generated source (for debugging) |
-| `procs.so` | last compiled procs shared library |
+| `nimcache/` | Nim's incremental build cache — persists across evals, so a datamancer-heavy delta compile stays fast |
+| `tmp/<tag>.nim`, `tmp/<tag>.so` | per-eval generated source and library, removed right after each `dlclose` |
 
 The cache invalidates automatically when you upgrade Nim or change package versions.
 

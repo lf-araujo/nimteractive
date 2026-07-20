@@ -35,6 +35,7 @@
 
 ;;; Code:
 
+(require 'org)
 (require 'ob)
 (require 'comint)
 (require 'json)
@@ -199,6 +200,10 @@
       (setq ob-nimteractive--awaiting-id id))
     (process-send-string proc (concat req "\n"))
     (while (with-current-buffer buf ob-nimteractive--awaiting-id)
+      (unless (process-live-p proc)
+        (with-current-buffer buf (setq ob-nimteractive--awaiting-id nil))
+        (error "nimteractive: process died while waiting for response to %s (exit status: %s)"
+               id (process-exit-status proc)))
       (unless (< (float-time) deadline)
         (with-current-buffer buf (setq ob-nimteractive--awaiting-id nil))
         (error "nimteractive: timeout waiting for response to %s" id))

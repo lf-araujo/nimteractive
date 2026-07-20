@@ -4,37 +4,42 @@ Persistent warm Nim session for interactive use from Emacs org-babel and Jupyter
 
 ## The Problem
 
-NimScript VM re-parses and re-evaluates source on every invocation. Even with a
-persistent process, heavy libraries (datamancer, arraymancer) pay generic
-instantiation and macro expansion costs at eval time, making interactive use
-sluggish.
+Interactive data work needs real Nim: heavy libraries (datamancer,
+arraymancer) that lean on generics, C interop, and dynlib bindings. An
+earlier version of this project evaluated blocks with NimScript's VM
+(`compiler/nimeval`'s `Interpreter`) for "instant" eval. NimScript is an
+AST interpreter with **no FFI** — it cannot `import` anything that touches
+compiled C code, which is exactly what datamancer/arraymancer do. That
+approach could never run the target workload; it's been replaced.
 
 ## Architecture
 
-Three layers, each with a distinct lifecycle:
+One layer, replayed through the real compiler on every eval:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  CORE  (stable, compiled binary)                            │
-│  imports datamancer, fastsem, arraymancer, ...              │
-│  compiled once, cached by hash(imports + nim version)       │
-│  recompiled only when the :precompile chunk changes         │
-└────────────────────────┬────────────────────────────────────┘
-                         │ dlopen
-┌────────────────────────▼────────────────────────────────────┐
-│  PROCS  (hot-reloaded shared library)                       │
-│  user-defined procs that call into core                     │
-│  compiled to .so on save, swapped live via dlopen/dlsym     │
-│  VM function pointers updated; no restart needed            │
-└────────────────────────┬────────────────────────────────────┘
-                         │ call
-┌────────────────────────▼────────────────────────────────────┐
-│  EVAL  (interactive blocks)                                 │
-│  arbitrary expressions sent block by block                  │
-│  calls into core symbols and hot-reloaded procs             │
-│  AST-walk cost only (no imports, no generic instantiation)  │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│  SESSION  (growing script: imports + procs + history)            │
+│                                                                    │
+│  Each eval block appends to `history` and replays the whole      │
+│  accumulated script for real:                                    │
+│                                                                    │
+│    write .nim file → `nim c --app:lib` against a persistent      │
+│    nimcache dir (keyed by sha256(imports | nim version |         │
+│    nimble.lock)) → dlopen the .so (Nim's --app:lib output runs   │
+│    NimMain as a POSIX constructor, executing all top-level       │
+│    statements and producing stdout) → dlclose immediately        │
+│                                                                    │
+│  Because the nimcache is shared and persistent, only the new     │
+│  delta needs re-codegen/re-link per block — datamancer's heavy   │
+│  import cost is paid once, at :precompile time.                  │
+└──────────────────────────────────────────────────────────────────┘
 ```
+
+Every replay is self-contained (imports+procs+history+new code compiled
+as one program), so cross-block `let`/`var` state works for free — no
+typed value store or cross-`.so` ABI needed. The trade-off: eval is a
+real compile+link, not instant. Sub-second once the nimcache is warm,
+not zero.
 
 ## Org-babel Usage
 
@@ -45,7 +50,7 @@ import datamancer
 import fastsem
 #+end_src
 
-# 2. Procs chunk — hot-reloaded on every execution
+# 2. Procs chunk — re-executed (and history cleared) on every run
 #+begin_src nim :session analysis :procs t
 proc normalize(df: DataFrame, col: string): DataFrame =
   let mu = df[col].mean
@@ -53,7 +58,7 @@ proc normalize(df: DataFrame, col: string): DataFrame =
   result = df.mutate(col, (c: float) => (c - mu) / sd)
 #+end_src
 
-# 3. Regular eval blocks — fast, call into core + procs
+# 3. Regular eval blocks — real compile against the warm nimcache
 #+begin_src nim :session analysis
 let df = readCsv("data.csv")
 let clean = df.normalize("score")
@@ -92,13 +97,11 @@ nimteractive/
 │   ├── nimteractive.nim        # entry point / server loop
 │   └── nimteractive/
 │       ├── protocol.nim        # JSON message types, read/write
-│       ├── compiler.nim        # compile core binary, cache by hash
-│       ├── hotreload.nim       # compile procs to .so, dlopen/dlsym
-│       └── session.nim         # VM state, eval, symbol tracking
-├── editors/
-│   └── emacs/
-│       └── ob-nimteractive.el  # org-babel backend + comint buffer
-└── tests/
+│       ├── compiler.nim        # cache key/dir helpers, compileToLib
+│       └── session.nim         # growing script, compile+dlopen+dlclose eval
+├── tests/
+│   └── smoke-test.org          # org-babel regression fixture
+└── ob-nimteractive.el          # org-babel backend + comint buffer
 ```
 
 ## Cache Strategy
@@ -106,31 +109,39 @@ nimteractive/
 Cache key: `sha256(sorted_imports | nim_version | nimble.lock)`
 
 Stored in `~/.cache/nimteractive/<hash>/`:
-- `host` — compiled binary
-- `host.nim` — generated source (for debugging)
-- `procs.so` — last compiled procs shared library
+- `nimcache/` — Nim's own incremental build cache, persistent across evals
+  in the session; this is what keeps a datamancer-heavy delta compile fast
+- `tmp/<tag>.nim`, `tmp/<tag>.so` — per-eval source/library, removed right
+  after each `dlclose`
 
 Cache invalidates automatically on Nim upgrade or package version change.
 
-## Hot Reload Mechanism
+## Eval Mechanism
 
-1. User re-executes the `:procs t` block
-2. ob-nimteractive sends `load_procs` with the block source
-3. Server writes source to `~/.cache/nimteractive/<hash>/procs.nim`
-4. Compiles with `--app:lib -d:release`
-5. `dlclose` old `.so`, `dlopen` new `.so`
-6. Updates function pointer table in the VM scope
-7. Responds `reloaded`
+1. `evalBlock` appends the new code to `history` and composes
+   `imports + procs + history` into one script
+2. `compiler.compileToLib` writes it to `tmp/<tag>.nim` and runs
+   `nim c --app:lib -d:release --nimcache:<key>/nimcache -o:<tag>.so`
+3. `dlopen`s the `.so` — Nim's `--app:lib` output runs `NimMain` as a
+   POSIX constructor at load time, executing all top-level statements
+   (imports, procs, every prior history line, and the new code) and
+   producing the stdout captured via a pipe
+4. `dlclose`s immediately — nothing needs to survive across the boundary
+   since the next eval recompiles everything from scratch anyway
+5. Only the new output delta (bytes past the previous run's length) is
+   returned to the caller
 
-The core binary is never restarted. DataFrame state, fitted models, loaded data — all survive a procs reload.
+`:procs t` blocks go through the same path (`setProcs`), just clearing
+`history` first — same documented trade-off as before: variables that
+depended on the old proc signatures are gone and must be re-established.
 
 ## Emacs Integration
 
-- `*Nimteractive*` comint buffer — interactive terminal, shared process with ob
-- `C-c C-z` — jump to session buffer (like ESS)
-- `C-c C-c` or `C-RET` — send expression from comint buffer
+- `*Nimteractive:<name>*` comint buffer — interactive terminal, shared process with ob
+- `C-c C-v z` — jump to (or start) the session buffer (like ESS)
+- `RET` — send expression from comint buffer
 - `:session <name>` header — named sessions, multiple sessions supported
-- `ob-nimteractive-start-session` — starts session, shows "compiling..." if cache miss
+- Opening a nim block with `C-c '` shows the session buffer alongside the edit buffer
 
 ## Out of Scope (for now)
 
