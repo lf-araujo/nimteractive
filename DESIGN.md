@@ -41,7 +41,22 @@ typed value store or cross-`.so` ABI needed. The trade-off: eval is a
 real compile+link, not instant. Sub-second once the nimcache is warm,
 not zero.
 
-## Org-babel Usage
+### Hot reload (redefinition-shadowing)
+
+History isn't just a growing string — each entry tracks the top-level
+`let`/`var`/`const`/`proc` names it declares (`declaredNames` in
+session.nim, a line-based heuristic, not a real parser). When a new
+block redeclares an existing name, the earlier entry that declared it is
+dropped from the replay before compiling, instead of erroring with
+"redefinition of 'x'". This lets you edit-and-rerun the same conceptual
+block repeatedly, like a REPL cell, without resetting the whole session.
+
+Known limitation: if a later, *unrelated* block already reads the first
+declaration before it gets shadowed by a second redefinition, that
+in-between block is left with a dangling reference once the name it
+depends on disappears from the replay — no dependency tracking, so this
+surfaces as a compile error rather than being silently handled. Recover
+by re-running (or removing) the affected block.
 
 ```org
 # 1. Core chunk — run once, triggers compilation if cache miss

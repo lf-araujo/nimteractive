@@ -18,13 +18,16 @@ import std/[dynlib, os, posix, strutils, sequtils]
 import ./compiler
 
 type
+  HistEntry = object
+    code: string
+    names: seq[string]  ## top-level let/var/const/proc names this entry declares
+
   Session* = ref object
     key: string
     blockCounter: int
     imports: string
     procs: string
-    history: string
-    outputBaseline: int
+    history: seq[HistEntry]
 
 var gSession*: Session
 
@@ -34,10 +37,57 @@ proc newSession*(): Session =
 proc initGlobalSession*() =
   gSession = newSession()
 
-proc fullScript(s: Session): string =
+proc declaredNames(code: string): seq[string] =
+  ## Heuristic, line-based scan for names a block of code declares at top
+  ## level — not a real parser, just enough to drive redefinition-shadowing
+  ## (see evalBlock). Misses multi-line declarations split across lines
+  ## before the first `=`, which is rare in practice.
+  for rawLine in code.splitLines:
+    let line = rawLine.strip()
+    for prefix in ["let ", "var ", "const "]:
+      if line.startsWith(prefix):
+        let rest = line[prefix.len..^1]
+        let eqIdx = rest.find('=')
+        let namesPart = if eqIdx >= 0: rest[0..<eqIdx] else: rest
+        for n in namesPart.split(','):
+          var nm = n.strip(chars = Whitespace + {'(', ')'})
+          let colonIdx = nm.find(':')
+          if colonIdx >= 0: nm = nm[0..<colonIdx].strip()
+          if nm.len > 0 and nm[0] in {'a'..'z', 'A'..'Z', '_'}:
+            result.add(nm)
+    if line.startsWith("proc "):
+      let rest = line[5..^1]
+      var nameEnd = rest.len
+      let parenIdx = rest.find('(')
+      if parenIdx >= 0 and parenIdx < nameEnd: nameEnd = parenIdx
+      let starIdx = rest.find('*')
+      if starIdx >= 0 and starIdx < nameEnd: nameEnd = starIdx
+      let nm = rest[0..<nameEnd].strip()
+      if nm.len > 0: result.add(nm)
+
+proc withoutShadowed(entries: seq[HistEntry], names: seq[string]): seq[HistEntry] =
+  ## Drop any history entry that declares a name being redefined by `names`
+  ## — this is the "hot reload" mechanism: re-running an edited block that
+  ## redeclares `let lines = ...` replaces the old declaration's entire
+  ## entry (imports/side-effects included, like re-running an edited
+  ## notebook cell) instead of erroring with "redefinition of 'lines'".
+  if names.len == 0: return entries
+  for e in entries:
+    var shadowed = false
+    for n in e.names:
+      if n in names:
+        shadowed = true
+        break
+    if not shadowed: result.add(e)
+
+proc scriptFor(s: Session, entries: seq[HistEntry]): string =
   result = s.imports
   if s.procs != "": result &= "\n" & s.procs
-  if s.history != "": result &= "\n" & s.history
+  for entry in entries:
+    result &= "\n" & entry.code
+
+proc fullScript(s: Session): string =
+  s.scriptFor(s.history)
 
 proc nextTag(s: Session; suffix: string = ""): string =
   inc s.blockCounter
@@ -84,7 +134,10 @@ proc evalRaw(s: Session, script: string, tag: string): tuple[stdout: string, err
   removeFile(soPath)
   removeFile(s.key.tmpDir / (tag & ".nim"))
 
-const RuntimeErrorMarker = "\x01NIMTERACTIVE_RUNTIME_ERROR\x01"
+const
+  RuntimeErrorMarker = "\x01NIMTERACTIVE_RUNTIME_ERROR\x01"
+  BeginMarker = "\x02NIMTERACTIVE_BEGIN\x02"
+  EndMarker = "\x02NIMTERACTIVE_END\x02"
 
 proc wrapGuarded(code: string): string =
   ## Bare `except:` does NOT catch Defect-derived exceptions (AssertionDefect,
@@ -94,6 +147,10 @@ proc wrapGuarded(code: string): string =
   ## Defect:` does catch them, so the block runs inside this guard.
   ## `import`/`from` lines have to stay outside the try (Nim only allows
   ## them at top level), so they're hoisted out rather than indented.
+  ## Begin/end markers bracket the block's own output so runGuarded can
+  ## extract exactly this block's contribution regardless of what earlier
+  ## history entries print when replayed alongside it — a byte-offset
+  ## delta doesn't work once entries can be dropped (see withoutShadowed).
   var imports, body: seq[string]
   for line in code.splitLines:
     let s = line.strip()
@@ -104,73 +161,73 @@ proc wrapGuarded(code: string): string =
   result = ""
   if imports.len > 0:
     result &= imports.join("\n") & "\n"
+  result &= "echo \"" & BeginMarker & "\"\n"
   result &= "try:\n" & indent(body.join("\n"), 2) &
     "\nexcept CatchableError, Defect:\n" &
-    "  echo \"" & RuntimeErrorMarker & "\", getCurrentExceptionMsg()"
+    "  echo \"" & RuntimeErrorMarker & "\", getCurrentExceptionMsg()\n"
+  result &= "echo \"" & EndMarker & "\""
 
 proc runGuarded(s: Session; prefix: string; code: string; tag: string): tuple[stdout: string, err: string] =
   let (full, err) = s.evalRaw(prefix & "\n" & wrapGuarded(code), tag)
   if err != "":
     return ("", err)
-  let idx = full.find(RuntimeErrorMarker)
-  if idx >= 0:
-    return ("", full[idx + RuntimeErrorMarker.len ..^ 1].strip())
-  result = (full, "")
+  let beginIdx = full.find(BeginMarker)
+  if beginIdx < 0:
+    return ("", "internal error: output markers not found in: " & full)
+  let contentStart = full.find('\n', beginIdx) + 1
+  let endIdx = full.find(EndMarker, contentStart)
+  let content = if endIdx >= 0: full[contentStart ..< endIdx] else: full[contentStart..^1]
+  let runtimeIdx = content.find(RuntimeErrorMarker)
+  if runtimeIdx >= 0:
+    return ("", content[runtimeIdx + RuntimeErrorMarker.len ..^ 1].strip())
+  result = (content.strip(leading = false), "")
 
 proc setImports*(s: Session; imports: seq[string]): tuple[stdout: string, err: string] =
   s.imports = imports.mapIt("import " & it).join("\n")
   s.procs = ""
-  s.history = ""
-  s.outputBaseline = 0
+  s.history = @[]
   s.key = compiler.cacheKey(imports)
   result = s.evalRaw(s.imports, s.nextTag())
 
 proc setProcs*(s: Session; code: string): tuple[stdout: string, err: string] =
   s.procs = code
-  s.history = ""
-  s.outputBaseline = 0
+  s.history = @[]
   result = s.evalRaw(s.imports & "\n" & s.procs, s.nextTag())
 
-proc deltaOut(s: Session; full: string): string =
-  if full.len > s.outputBaseline: full[s.outputBaseline..^1].strip()
-  else: ""
-
 proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
-  ## Append to history, replay full script, return only the new output delta.
-  ## If the expression "has to be used", retry with `echo` (prints the value),
+  ## Append to history, replay full script, return this block's own output.
+  ## If a new entry redeclares a name an earlier entry declared (hot
+  ## reload), the earlier entry is dropped from the replay first. If the
+  ## expression "has to be used", retry with `echo` (prints the value),
   ## then fall back to `discard` for types with no $ operator.
   let trimmed = code.strip()
 
   # Attempt 1: as-is
   block:
-    let (full, err) = s.runGuarded(s.fullScript(), trimmed, s.nextTag())
+    let names = declaredNames(trimmed)
+    let candidateHist = s.history.withoutShadowed(names)
+    let (output, err) = s.runGuarded(s.scriptFor(candidateHist), trimmed, s.nextTag())
     if err == "":
-      s.history &= "\n" & trimmed
-      let newOut = s.deltaOut(full)
-      s.outputBaseline = full.len
-      return (newOut, "")
+      s.history = candidateHist & HistEntry(code: trimmed, names: names)
+      return (output, "")
     elif "has to be used" notin err:
       return ("", err)  # real error, don't touch history
 
   # Attempt 2: wrap in echo — shows the value like a proper REPL
   block:
     let echoCode = "echo " & trimmed
-    let (full, err) = s.runGuarded(s.fullScript(), echoCode, s.nextTag("echo"))
+    let (output, err) = s.runGuarded(s.fullScript(), echoCode, s.nextTag("echo"))
     if err == "":
-      s.history &= "\n" & echoCode
-      let newOut = s.deltaOut(full)
-      s.outputBaseline = full.len
-      return (newOut, "")
+      s.history.add HistEntry(code: echoCode, names: @[])
+      return (output, "")
 
   # Attempt 3: discard — for types with no $ operator
   block:
     let discardCode = "discard " & trimmed
-    let (full, err) = s.runGuarded(s.fullScript(), discardCode, s.nextTag("discard"))
+    let (output, err) = s.runGuarded(s.fullScript(), discardCode, s.nextTag("discard"))
     if err == "":
-      s.history &= "\n" & discardCode
-      let newOut = s.deltaOut(full)
-      s.outputBaseline = full.len
-      return (newOut, "")
+      s.history.add HistEntry(code: discardCode, names: @[])
+      return (output, "")
 
   # All attempts failed — return error without touching history
   result = ("", "error: " & trimmed)
@@ -178,5 +235,4 @@ proc evalBlock*(s: Session; code: string): tuple[stdout: string, err: string] =
 proc resetSession*(s: Session) =
   s.imports = ""
   s.procs = ""
-  s.history = ""
-  s.outputBaseline = 0
+  s.history = @[]

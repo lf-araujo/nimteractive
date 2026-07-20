@@ -15,6 +15,7 @@ import std/strutils
 #+end_src
 
 #+RESULTS:
+: [session ready — 1309ms]
 
 * FFI proof
 
@@ -28,7 +29,7 @@ echo "pid=", c_getpid()
 #+end_src
 
 #+RESULTS:
-: pid=5643
+: pid=10577
 
 * Cross-block state
 
@@ -61,6 +62,41 @@ Expected output: =2=.
 #+RESULTS:
 : 2
 
+* Hot reload (redefinition-shadowing)
+
+Re-running a block that redeclares an existing top-level name (a `let`,
+`var`, `const`, or `proc`) drops the earlier declaration from history
+instead of erroring with "redefinition of 'x'" — the point being you can
+edit-and-rerun the *same* block over and over, like a normal REPL cell,
+without needing to reset the whole session. Each of these three must be
+run as a *separate* `C-c C-c` — putting them in one block is just invalid
+Nim (two `var lines` in one scope) and has nothing to do with this
+feature. Expected output: =2=, then =3=, then =3= (the third block reads
+the redefinition from the second, not the first).
+
+#+begin_src nim
+var lines = @[1, 2]
+echo lines.len
+#+end_src
+
+#+RESULTS:
+: 2
+
+#+begin_src nim
+var lines = @[1, 2, 3]
+echo lines.len
+#+end_src
+
+#+RESULTS:
+: 3
+
+#+begin_src nim
+echo lines.len
+#+end_src
+
+#+RESULTS:
+: 3
+
 * fastsem (external binary, shelled out via osproc)
 
 fastsem (https://github.com/lf-araujo/fastsemR, installed at
@@ -71,6 +107,23 @@ seed, write a lavaan-style =.sem= model, run fastsem against it, and
 print the fit statistics and loadings. Expected output: chi-square
 ~1.68, p-value 1.0000, and loadings for eta->x2/eta->x3 both close to
 1.0 (seeded RNG makes this reproducible).
+
+#+begin_src nim
+  var lines = @[1, 2]
+  echo lines.len
+#+end_src
+
+#+RESULTS:
+: 2
+#+begin_src nim
+  var lines = @[1, 2, 3]
+  echo lines.len
+  echo lines.len
+#+end_src
+
+#+RESULTS:
+: 3
+: 3
 
 #+begin_src nim
 import std/[random, os, osproc, strformat, strutils]

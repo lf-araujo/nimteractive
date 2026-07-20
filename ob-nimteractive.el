@@ -152,8 +152,14 @@
             (condition-case _err
                 (let ((resp (json-parse-string line :object-type 'alist)))
                   (setq ob-nimteractive--last-response resp)
-                  (when (equal ob-nimteractive--awaiting-id
-                               (alist-get 'id resp))
+                  ;; "compiling" is an interim ack shared by the same id as
+                  ;; the terminal "ready"/"reloaded"/"error" that follows
+                  ;; (precompile, load_procs) — don't resolve on it, or the
+                  ;; real response is left unconsumed and desyncs the next
+                  ;; request's matching.
+                  (when (and (equal ob-nimteractive--awaiting-id
+                                     (alist-get 'id resp))
+                             (not (equal (alist-get 'op resp) "compiling")))
                     (setq ob-nimteractive--awaiting-id nil))
                   (setq display
                         (concat display
@@ -193,7 +199,7 @@
 (defun ob-nimteractive--send-request (proc request-alist)
   "Send REQUEST-ALIST as JSON to PROC, wait for matching response, return it."
   (let* ((id (format "b%x" (random most-positive-fixnum)))
-         (req (json-encode (cons `(id . ,id) request-alist)))
+         (req (json-encode (append (list (cons 'id id)) request-alist)))
          (buf (process-buffer proc))
          (deadline (+ (float-time) ob-nimteractive-timeout)))
     (with-current-buffer buf
