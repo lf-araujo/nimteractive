@@ -11,10 +11,15 @@
 ;;
 ;; org-babel integration for nimteractive — a persistent warm Nim session.
 ;;
-;; Three block types, selected by header args:
+;; Block types, selected by header args:
 ;;
 ;;   :precompile t  — compile imports into the session (run once per session)
 ;;   :procs t       — define reusable procs; re-execute to hot-reload
+;;   :kernel t      — declare `type Kernel = object ...`; host-owned storage
+;;                    for that type persists across :procs reloads (unlike
+;;                    regular eval state). Populate it from a normal block
+;;                    that references `kernel` (e.g. `kernel.df = load(...)`)
+;;                    — such a block runs once and is not replayed.
 ;;   (default)      — eval in the warm VM; state accumulates
 ;;
 ;; Also provides a comint-based *Nimteractive:<session>* buffer for interactive
@@ -191,6 +196,9 @@
      ((string= op "reloaded")
       (format "[procs reloaded — %dms]\n"
               (or (alist-get 'elapsed_ms resp) 0)))
+     ((string= op "kernel_ready")
+      (format "[kernel ready — %dms]\n"
+              (or (alist-get 'elapsed_ms resp) 0)))
      (t ""))))
 
 ;;; ---------------------------------------------------------------------------
@@ -225,6 +233,7 @@
   (let* ((session (or (cdr (assq :session params)) "default"))
          (precompile (cdr (assq :precompile params)))
          (procs (cdr (assq :procs params)))
+         (kernel (cdr (assq :kernel params)))
          (proc (ob-nimteractive--ensure-session session)))
     (cond
      (precompile
@@ -235,6 +244,10 @@
      (procs
       (let ((resp (ob-nimteractive--send-request
                    proc `((op . "load_procs") (code . ,body)))))
+        (ob-nimteractive--format-babel-result resp)))
+     (kernel
+      (let ((resp (ob-nimteractive--send-request
+                   proc `((op . "set_kernel") (code . ,body)))))
         (ob-nimteractive--format-babel-result resp)))
      (t
       (let ((resp (ob-nimteractive--send-request
@@ -265,6 +278,9 @@
                 (if (eq (alist-get 'cache_hit resp) t) ", cached" "")))
        ((string= op "reloaded")
         (format "[procs reloaded — %dms]"
+                (or (alist-get 'elapsed_ms resp) 0)))
+       ((string= op "kernel_ready")
+        (format "[kernel ready — %dms]"
                 (or (alist-get 'elapsed_ms resp) 0)))
        (t "")))))
 

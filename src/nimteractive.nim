@@ -5,9 +5,16 @@
 ##   imports  <- set by "precompile" op, warms module graph
 ##   procs    <- set by "load_procs" op, replaced on each reload
 ##   history  <- "eval" ops appended sequentially
+##   kernel   <- set by "set_kernel" op: host-owned persistent memory for a
+##               user-declared `type Kernel = object ...`. Eval blocks that
+##               reference `kernel` run once (not replayed via history) —
+##               their effect on kernel memory persists on its own, and
+##               survives a "load_procs" reload since that only clears
+##               history, never the kernel.
 ##
-## State persists across evals. Changing procs clears history (expected).
-## Changing imports resets everything (module graph rebuilt).
+## State persists across evals. Changing procs clears history (expected)
+## but never the kernel. Changing imports resets everything, kernel
+## included (module graph rebuilt).
 
 import std/[times, strutils]
 import nimteractive/[protocol, session]
@@ -31,6 +38,16 @@ proc handleLoadProcs(req: Request) =
     send Response(id: req.id, kind: rkError, msg: err)
   else:
     send Response(id: req.id, kind: rkReloaded, elapsedMs: elapsed)
+
+proc handleSetKernel(req: Request) =
+  send Response(id: req.id, kind: rkCompiling)
+  let t0 = epochTime()
+  let (_, err) = gSession.setKernel(req.kernelCode)
+  let elapsed = int((epochTime() - t0) * 1000)
+  if err != "":
+    send Response(id: req.id, kind: rkError, msg: err)
+  else:
+    send Response(id: req.id, kind: rkKernelReady, elapsedMs: elapsed)
 
 proc handleEval(req: Request) =
   let (stdout, err) = gSession.evalBlock(req.evalCode)
@@ -65,6 +82,7 @@ proc main() =
       case req.op
       of opPrecompile: handlePrecompile(req)
       of opLoadProcs:  handleLoadProcs(req)
+      of opSetKernel:  handleSetKernel(req)
       of opEval:       handleEval(req)
       of opComplete:   handleComplete(req)
       of opExit:       handleExit(req)

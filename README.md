@@ -69,7 +69,7 @@ Or load the file directly:
 
 ### org-babel blocks
 
-Three block types, selected by header arguments:
+Block types, selected by header arguments:
 
 **1. Precompile** — run once per session. Compiles your imports and caches the result.
 
@@ -98,6 +98,25 @@ let msg = shout("hello, nim")
 echo msg
 #+end_src
 ```
+
+**4. Kernel** — declare a type whose storage survives `:procs` reloads (unlike regular eval state, which a `:procs` reload clears). Body must be exactly a type declaration.
+
+```org
+#+begin_src nim :session analysis :kernel t
+type Kernel = object
+  df: DataFrame
+#+end_src
+```
+
+Populate it from a normal eval block that references `kernel` — such a block runs once (it's not replayed on later evals, since its effect already persists in kernel memory):
+
+```org
+#+begin_src nim :session analysis
+kernel.df = readCsv("big-file.csv")
+#+end_src
+```
+
+Now redefining `:procs` no longer costs you that load — `kernel.df` is still there afterward. See DESIGN.md's "Persistent kernel" section for the mechanism (host-owned memory, not Nim's own `--hotCodeReloading`, which doesn't compile alongside `osproc` on current Nim — see Nim issue #23162).
 
 ### Interactive session buffer
 
@@ -154,11 +173,15 @@ The server communicates over stdin/stdout using line-delimited JSON. You can dri
 ← {"op": "compiling",  "id": "3"}
 ← {"op": "reloaded",   "id": "3", "elapsed_ms": 1100}
 
-→ {"op": "complete",   "id": "4", "code": "df[\"", "cursor": 4}
-← {"op": "completions","id": "4", "items": []}
+→ {"op": "set_kernel", "id": "4", "code": "type Kernel = object\n  df: DataFrame\n"}
+← {"op": "compiling",  "id": "4"}
+← {"op": "kernel_ready", "id": "4", "elapsed_ms": 300}
 
-→ {"op": "exit",       "id": "5"}
-← {"op": "result",     "id": "5", "stdout": "bye", "value": ""}
+→ {"op": "complete",   "id": "5", "code": "df[\"", "cursor": 4}
+← {"op": "completions","id": "5", "items": []}
+
+→ {"op": "exit",       "id": "6"}
+← {"op": "result",     "id": "6", "stdout": "bye", "value": ""}
 ```
 
 ## Cache

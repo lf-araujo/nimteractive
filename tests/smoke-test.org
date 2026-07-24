@@ -97,6 +97,68 @@ echo lines.len
 #+RESULTS:
 : 3
 
+* Persistent kernel (:kernel t)
+
+Unlike =history= (which a =:procs= reload clears), data stored in a
+=:kernel t=-declared type lives in host-owned memory and survives a
+=:procs= reload untouched. See DESIGN.md's "Persistent kernel" section
+for the mechanism. Expected output: =count=3=, then =count=3= again
+*after* reloading =:procs= with a changed =summarize= — the reload
+changes the message text but the kernel data underneath is unaffected.
+
+#+begin_src nim :kernel t
+type Kernel = object
+  count: int
+  tags: seq[string]
+#+end_src
+
+#+RESULTS:
+: [kernel ready — 954ms]
+
+Populate it — this block references =kernel=, so it runs once and is
+not replayed on later evals (its effect already persists in kernel
+memory):
+
+#+begin_src nim
+kernel.count = 3
+kernel.tags = @["a", "b", "c"]
+#+end_src
+
+#+RESULTS:
+
+#+begin_src nim :procs t
+proc summarize(k: ptr Kernel): string =
+  "count=" & $k.count
+#+end_src
+
+#+RESULTS:
+: [procs reloaded — 750ms]
+
+#+begin_src nim
+echo summarize(kernel)
+#+end_src
+
+#+RESULTS:
+: count=3
+
+Redefine =:procs= again — this clears =history= (as always), but the
+kernel data is untouched:
+
+#+begin_src nim :procs t
+proc summarize(k: ptr Kernel): string =
+  "[v2] count=" & $k.count
+#+end_src
+
+#+RESULTS:
+: [procs reloaded — 745ms]
+
+#+begin_src nim
+echo summarize(kernel)
+#+end_src
+
+#+RESULTS:
+: [v2] count=3
+
 * fastsem (external binary, shelled out via osproc)
 
 fastsem (https://github.com/lf-araujo/fastsemR, installed at

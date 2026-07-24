@@ -58,6 +58,69 @@ depends on disappears from the replay — no dependency tracking, so this
 surfaces as a compile error rather than being silently handled. Recover
 by re-running (or removing) the affected block.
 
+### Persistent kernel (`:kernel t`)
+
+Redefinition-shadowing solves *editing* a block; it doesn't solve
+`:procs t` wiping `history` on every reload, which forces you to re-pay
+whatever an earlier block's setup cost was (e.g. loading a big
+dataframe) just to tweak an unrelated helper proc. Nim's own real hot
+code reloading (`--hotCodeReloading:on`) was investigated as a fix and
+rejected — it forces `-d:useNimRtl`, which doesn't compile alongside
+`osproc` on this Nim version (open upstream bug, Nim issue #23162), and
+`osproc` is load-bearing for `compiler.nim`'s own `nim c` invocation.
+
+The `:kernel t` block type takes a different approach, modeled on how
+NimForUE reloads Unreal plugin code without Nim's HCR: durable state
+lives in memory the *host* (the running `nimteractive` process) owns
+directly, never inside a disposable `.so` — the `.so` only supplies
+behavior that operates on that memory through a stable, pre-declared
+type. A `:kernel t` block's body must be exactly a type declaration:
+
+```org
+#+begin_src nim :session analysis :kernel t
+type Kernel = object
+  df: DataFrame
+  fitted: bool
+#+end_src
+```
+
+`setKernel` compiles a throwaway probe module just to get
+`sizeof(Kernel)`, then `alloc0`s that many bytes on the host side and
+keeps the pointer in `Session.kernelPtr` for the life of the process.
+Every later eval script — the ordinary replayed kind — is compiled with
+an unconditional `type Kernel = ...` (this schema, or an empty
+placeholder if no `:kernel` block was ever set) and its guarded body
+becomes a `proc nimteractive_entry(kernel: ptr Kernel) {.exportc,
+dynlib.}`; the host calls that proc explicitly right after `dlopen`,
+passing `Session.kernelPtr`, instead of relying on the `--app:lib` ctor
+auto-run (see `runLibEntry` in session.nim). `:procs t` reloads
+(`setProcs`) still clear `history`, exactly as before — they never
+touch `kernelPtr`, which is the whole point.
+
+A block that references the identifier `kernel` at all (`referencesKernel`
+in session.nim, a heuristic token scan like `declaredNames`) is treated
+as one-shot: it runs, its effect on kernel memory persists on its own,
+and it is *not* added to `history` — replaying it would just re-pay
+whatever it cost on every later unrelated eval, which is exactly the
+cost this feature exists to avoid. The trade-off: any local `let`/`var`
+such a block declares is not carried forward to later blocks (since it's
+never replayed) — read kernel fields directly (`kernel.df`) from each
+block that needs them instead.
+
+Confirmed by a standalone spike (`spike/kernel-reload/` on branch
+`kernel-state-reload`) before implementing this: 200 alternating swaps
+between two independently-compiled `.so` versions, mutating a shared
+`ptr State` with a growable `seq[string]` field, ran clean under
+AddressSanitizer — no heap corruption, no use-after-free, no leaks. That
+was the open question (whether separately-compiled `.so`s can safely
+grow/free an ORC-managed value passed by pointer without a shared
+runtime), and it held up empirically on this Nim 2.2.8/macOS arm64 setup.
+
+Known limitation: redeclaring `:kernel t` with a changed schema resets
+the data (old bytes are `dealloc`'d, new storage is zero-initialized) —
+there's no attempt to migrate field values across a layout change, the
+same wall Nim's own HCR hits with live instances.
+
 ```org
 # 1. Core chunk — run once, triggers compilation if cache miss
 #+begin_src nim :session analysis :precompile t
@@ -98,8 +161,12 @@ Line-delimited JSON over stdin/stdout. Synchronous request/response per message.
 ← {"op": "compiling",  "id": "3"}
 ← {"op": "reloaded",   "id": "3", "elapsed_ms": 1200}
 
-→ {"op": "complete",   "code": "df[\"", "cursor": 4, "id": "4"}
-← {"op": "completions","id": "4", "items": ["col1", "col2"]}
+→ {"op": "set_kernel", "code": "type Kernel = object\n  df: DataFrame\n", "id": "4"}
+← {"op": "compiling",  "id": "4"}
+← {"op": "kernel_ready", "id": "4", "elapsed_ms": 300}
+
+→ {"op": "complete",   "code": "df[\"", "cursor": 4, "id": "5"}
+← {"op": "completions","id": "5", "items": ["col1", "col2"]}
 ```
 
 ## File Layout
@@ -134,21 +201,35 @@ Cache invalidates automatically on Nim upgrade or package version change.
 ## Eval Mechanism
 
 1. `evalBlock` appends the new code to `history` and composes
-   `imports + procs + history` into one script
+   `imports + Kernel type + procs + history` into one script (attempt 1;
+   attempts 2/3 retry with `echo`/`discard` wrapping for expression
+   statements — see `session.nim`)
 2. `compiler.compileToLib` writes it to `tmp/<tag>.nim` and runs
    `nim c --app:lib -d:release --nimcache:<key>/nimcache -o:<tag>.so`
-3. `dlopen`s the `.so` — Nim's `--app:lib` output runs `NimMain` as a
-   POSIX constructor at load time, executing all top-level statements
-   (imports, procs, every prior history line, and the new code) and
-   producing the stdout captured via a pipe
-4. `dlclose`s immediately — nothing needs to survive across the boundary
-   since the next eval recompiles everything from scratch anyway
-5. Only the new output delta (bytes past the previous run's length) is
-   returned to the caller
+3. `dlopen`s the `.so`. Everything except the new block's own code is
+   plain declarations (imports, the `Kernel` type, `:procs`-defined
+   procs, replayed history) — no side effects at `--app:lib`'s ctor
+   auto-run. The new block's guarded body is instead the definition of
+   `proc nimteractive_entry(kernel: ptr Kernel) {.exportc, dynlib.}`,
+   which `runLibEntry` looks up via `symAddr` and calls explicitly right
+   after `dlopen`, passing `Session.kernelPtr` — that call is where the
+   block's code actually executes and stdout is produced (captured via
+   a pipe around the whole `loadLib`/call/`unloadLib` sequence)
+4. `dlclose`s immediately after — nothing else needs to survive across
+   the boundary, since the next eval recompiles everything from scratch
+   anyway, *except* whatever the block wrote into `kernel.*` fields,
+   which lives in host memory outside the `.so` entirely (see "Persistent
+   kernel" above)
+5. Begin/end markers bracket the block's own stdout so it can be
+   extracted exactly, regardless of what earlier history entries print
+   when replayed alongside it
 
-`:procs t` blocks go through the same path (`setProcs`), just clearing
-`history` first — same documented trade-off as before: variables that
-depended on the old proc signatures are gone and must be re-established.
+`:procs t` blocks go through the same compile path (`setProcs`), just
+clearing `history` first — same documented trade-off as before:
+variables that depended on the old proc signatures are gone and must be
+re-established. Kernel data is the exception: `setProcs` never touches
+`kernelPtr`, so state declared via `:kernel t` survives a `:procs`
+reload untouched.
 
 ## Emacs Integration
 

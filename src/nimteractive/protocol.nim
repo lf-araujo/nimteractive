@@ -8,6 +8,7 @@ type
     opEval = "eval"
     opPrecompile = "precompile"
     opLoadProcs = "load_procs"
+    opSetKernel = "set_kernel"
     opComplete = "complete"
     opExit = "exit"
 
@@ -20,6 +21,8 @@ type
       imports*: seq[string]
     of opLoadProcs:
       procsCode*: string
+    of opSetKernel:
+      kernelCode*: string
     of opComplete:
       completeCode*: string
       cursor*: int
@@ -27,7 +30,7 @@ type
       discard
 
   ResponseKind* = enum
-    rkResult, rkError, rkCompiling, rkReady, rkReloaded, rkCompletions
+    rkResult, rkError, rkCompiling, rkReady, rkReloaded, rkKernelReady, rkCompletions
 
   Response* = object
     id*: string
@@ -57,6 +60,8 @@ proc parseRequest*(line: string): Request =
     result = Request(op: opPrecompile, id: id, imports: imports)
   of "load_procs":
     result = Request(op: opLoadProcs, id: id, procsCode: j["code"].getStr)
+  of "set_kernel":
+    result = Request(op: opSetKernel, id: id, kernelCode: j["code"].getStr)
   of "complete":
     result = Request(op: opComplete, id: id,
                      completeCode: j["code"].getStr,
@@ -84,6 +89,9 @@ proc toJson*(r: Response): JsonNode =
     result["elapsed_ms"] = %r.elapsedMs
   of rkReloaded:
     result["op"] = %"reloaded"
+    result["elapsed_ms"] = %r.elapsedMs
+  of rkKernelReady:
+    result["op"] = %"kernel_ready"
     result["elapsed_ms"] = %r.elapsedMs
   of rkCompletions:
     result["op"] = %"completions"
