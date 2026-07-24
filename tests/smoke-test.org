@@ -15,7 +15,7 @@ import std/strutils
 #+end_src
 
 #+RESULTS:
-: [session ready — 1309ms]
+: [session ready — 815ms]
 
 * FFI proof
 
@@ -29,7 +29,7 @@ echo "pid=", c_getpid()
 #+end_src
 
 #+RESULTS:
-: pid=10577
+: pid=29267
 
 * Cross-block state
 
@@ -113,7 +113,7 @@ type Kernel = object
 #+end_src
 
 #+RESULTS:
-: [kernel ready — 954ms]
+: [kernel ready — 738ms]
 
 Populate it — this block references =kernel=, so it runs once and is
 not replayed on later evals (its effect already persists in kernel
@@ -132,7 +132,7 @@ proc summarize(k: ptr Kernel): string =
 #+end_src
 
 #+RESULTS:
-: [procs reloaded — 750ms]
+: [procs reloaded — 926ms]
 
 #+begin_src nim
 echo summarize(kernel)
@@ -150,7 +150,7 @@ proc summarize(k: ptr Kernel): string =
 #+end_src
 
 #+RESULTS:
-: [procs reloaded — 745ms]
+: [procs reloaded — 901ms]
 
 #+begin_src nim
 echo summarize(kernel)
