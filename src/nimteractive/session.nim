@@ -287,7 +287,7 @@ proc setKernel*(s: Session; schemaCode: string): tuple[stdout: string, err: stri
   ## attempt to migrate old field values, matching Nim's own HCR limitation
   ## that live instances can't survive a type-layout change).
   let tag = s.nextTag("kernel")
-  let probe = schemaCode & "\nproc nimteractive_kernel_size(): int {.exportc, dynlib.} = sizeof(Kernel)\n"
+  let probe = s.imports & "\n" & schemaCode & "\nproc nimteractive_kernel_size(): int {.exportc, dynlib.} = sizeof(Kernel)\n"
   let (soPath, compileErr) = compiler.compileToLib(s.key, probe, tag)
   if compileErr != "":
     return ("", compileErr)
