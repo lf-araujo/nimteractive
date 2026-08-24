@@ -11,8 +11,14 @@ type
     opComplete = "complete"
     opExit = "exit"
 
+  Backend* = enum
+    beAuto = "auto"      # try vm first, promote to native on FFI errors (default)
+    beVm = "vm"          # NimScript VM (fast but no FFI)
+    beNative = "native"  # Compiled subprocess (Path B; supports fastsem etc.)
+
   Request* = object
     id*: string
+    backend*: Backend  # defaults to beAuto
     case op*: OpKind
     of opEval:
       evalCode*: string
@@ -43,26 +49,36 @@ type
     # rkCompletions
     items*: seq[string]
 
+proc parseBackend(j: JsonNode): Backend =
+  if j.hasKey("backend"):
+    case j["backend"].getStr
+    of "native": beNative
+    of "vm": beVm
+    of "auto", "": beAuto
+    else: beAuto
+  else: beAuto
+
 proc parseRequest*(line: string): Request =
   let j = parseJson(line)
   let op = j["op"].getStr
   let id = j["id"].getStr
+  let be = parseBackend(j)
   case op
   of "eval":
-    result = Request(op: opEval, id: id, evalCode: j["code"].getStr)
+    result = Request(op: opEval, id: id, backend: be, evalCode: j["code"].getStr)
   of "precompile":
     var imports: seq[string]
     for item in j["imports"]:
       imports.add item.getStr
-    result = Request(op: opPrecompile, id: id, imports: imports)
+    result = Request(op: opPrecompile, id: id, backend: be, imports: imports)
   of "load_procs":
-    result = Request(op: opLoadProcs, id: id, procsCode: j["code"].getStr)
+    result = Request(op: opLoadProcs, id: id, backend: be, procsCode: j["code"].getStr)
   of "complete":
-    result = Request(op: opComplete, id: id,
+    result = Request(op: opComplete, id: id, backend: be,
                      completeCode: j["code"].getStr,
                      cursor: j["cursor"].getInt)
   of "exit":
-    result = Request(op: opExit, id: id)
+    result = Request(op: opExit, id: id, backend: be)
   else:
     raise newException(ValueError, "unknown op: " & op)
 

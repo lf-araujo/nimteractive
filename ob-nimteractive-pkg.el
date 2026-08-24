@@ -2,5 +2,5 @@
   "org-babel backend for persistent Nim sessions via nimteractive."
   '((emacs "29.1")
     (org "9.6"))
-  :url "https://github.com/lmbelo/nimteractive"
+  :url "https://github.com/lf-araujo/nimteractive"
   :keywords '("languages" "nim" "org-babel" "repl"))

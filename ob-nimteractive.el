@@ -15,7 +15,16 @@
 ;;
 ;;   :precompile t  — compile imports into the session (run once per session)
 ;;   :procs t       — define reusable procs; re-execute to hot-reload
-;;   (default)      — eval in the warm VM; state accumulates
+;;   (default)      — eval in the warm session; state accumulates
+;;
+;; Backend selection (header arg :backend):
+;;
+;;   auto    — try the VM first; if a precompile fails on something the VM
+;;             can't run (importc, missing runtime routines, …), the server
+;;             promotes that session to native automatically. (Default.)
+;;   vm      — force the NimScript VM (fast, no FFI / importc).
+;;   native  — force the compiled-subprocess backend (supports fastsem,
+;;             arraymancer, etc.; pays a ~5 s first-time compile per import set).
 ;;
 ;; Also provides a comint-based *Nimteractive:<session>* buffer for interactive
 ;; use, analogous to ESS's *R* buffer.
@@ -214,29 +223,61 @@
   (let* ((session (or (cdr (assq :session params)) "default"))
          (precompile (cdr (assq :precompile params)))
          (procs (cdr (assq :procs params)))
-         (proc (ob-nimteractive--ensure-session session)))
+         (backend (ob-nimteractive--backend-arg params))
+         (proc (ob-nimteractive--ensure-session session))
+         (extra (when backend `((backend . ,backend)))))
     (cond
      (precompile
       (let* ((imports (ob-nimteractive--extract-imports body))
              (resp (ob-nimteractive--send-request
-                    proc `((op . "precompile") (imports . ,imports)))))
+                    proc (append `((op . "precompile") (imports . ,imports))
+                                 extra))))
         (ob-nimteractive--format-babel-result resp)))
      (procs
       (let ((resp (ob-nimteractive--send-request
-                   proc `((op . "load_procs") (code . ,body)))))
+                   proc (append `((op . "load_procs") (code . ,body))
+                                extra))))
         (ob-nimteractive--format-babel-result resp)))
      (t
       (let ((resp (ob-nimteractive--send-request
-                   proc `((op . "eval") (code . ,body)))))
+                   proc (append `((op . "eval") (code . ,body))
+                                extra))))
         (ob-nimteractive--format-babel-result resp))))))
 
+(defun ob-nimteractive--backend-arg (params)
+  "Return the :backend header value as a string, or nil when unset.
+Accepts auto/vm/native; rejects anything else with a user error."
+  (let ((v (cdr (assq :backend params))))
+    (cond
+     ((null v) nil)
+     ((symbolp v) (ob-nimteractive--backend-arg
+                   `((:backend . ,(symbol-name v)))))
+     ((member v '("auto" "vm" "native")) v)
+     (t (user-error "Invalid :backend %S (use auto, vm, or native)" v)))))
+
 (defun ob-nimteractive--extract-imports (body)
-  "Extract module names from import statements in BODY."
+  "Extract module names from import statements in BODY.
+Handles three syntaxes:
+  import foo
+  import foo, bar
+  import std/[strformat, sequtils, math]   → std/strformat, std/sequtils, …"
   (let (imports)
     (dolist (line (split-string body "\n"))
-      (when (string-match "^import +\\(.*\\)" line)
-        (dolist (name (split-string (match-string 1 line) "[ ,]+" t))
-          (push (string-trim name) imports))))
+      (when (string-match "^[[:space:]]*import +\\(.*\\)" line)
+        (let ((rhs (string-trim (match-string 1 line))))
+          (cond
+           ;; bracketed: PREFIX/[a, b, c]  →  PREFIX/a, PREFIX/b, PREFIX/c
+           ((string-match "\\`\\(.*?\\)/?\\[\\(.*\\)\\]\\'" rhs)
+            (let ((prefix (match-string 1 rhs))
+                  (names  (match-string 2 rhs)))
+              (dolist (n (split-string names "[ ,]+" t))
+                (push (concat (if (string-empty-p prefix) "" (concat prefix "/"))
+                              (string-trim n))
+                      imports))))
+           ;; comma-separated bare module names
+           (t
+            (dolist (name (split-string rhs "[ ,]+" t))
+              (push (string-trim name) imports)))))))
     (nreverse imports)))
 
 (defun ob-nimteractive--format-babel-result (resp)

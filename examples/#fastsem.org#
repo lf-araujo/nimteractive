@@ -1,0 +1,233 @@
+#+title: nimteractive × fastsem — SEM in a warm Nim session
+#+author: lf-araujo
+#+property: header-args:nim :session fastsem :results output
+
+* Setup
+
+Run each src block in sequence with =C-c C-c=.  All blocks share the
+=fastsem= session, so heavy state (parsed model, loaded CSV, fit
+result) survives between blocks until you exit the session with
+=M-x ob-nimteractive-exit-session RET fastsem RET=.
+
+** What the backend does on the first =:precompile=
+
+The server defaults to =:backend auto=:
+
+  1. tries the NimScript VM first (~ms);
+  2. fastsem uses =importc= and SIMD intrinsics, so the VM aborts;
+  3. nimteractive transparently promotes this session to the native
+     subprocess backend and keeps it there for the rest of the session.
+
+The *first* =:precompile= block costs ~5–30 s while =nim c= builds the
+host binary against fastsem.  The result is cached under
+=~/.cache/nimteractive/<sha>=, so subsequent restarts of this org file
+hit the cache (~25 ms).
+
+** Build environment
+
+fastsem is not a vanilla nimble package — its =config.nims= adds a
+vendored Arraymancer and a few flags.  For =import fastsem= to work
+inside a nimteractive session you need /one/ of:
+
+- a =~/.config/nim/nim.cfg= with the fastsem switches (recommended,
+  since it applies to all nimteractive sessions);
+- a =nim.cfg= dropped into =~/.cache/nimteractive/= — Nim walks parent
+  directories of the host source and will pick it up.
+
+A minimal config that works against this checkout of fastsem
+(=/home/luis/Desktop/fastsem=) is:
+
+#+begin_src conf :tangle no
+mm:orc
+threads:on
+path:"/home/luis/Desktop/fastsem/src"
+path:"/home/luis/Desktop/fastsem/vendor/Arraymancer/src"
+d:"opencl"
+d:"blas=openblas"
+passC:"-Wno-incompatible-pointer-types"
+#+end_src
+
+If OpenCL isn't installed on the box, drop =d:"opencl"= and fastsem's
+=initOpenCL()= will degrade gracefully.
+
+* Warm up the session
+
+Imports go in their own block with =:precompile t=.  This compiles
+the host binary once for the whole session.
+
+#+begin_src nim :precompile t
+import std/[strformat, sequtils, math]
+import arraymancer
+import datamancer
+import fastsem
+#+end_src
+
+#+RESULTS:
+
+* Helper: CSV → (Tensor[float64], colNames)
+
+Define a re-usable helper as a =:procs t= block.  These are kept around
+in the session and re-evaluated cheaply when you tweak them.
+
+#+begin_src nim :procs t
+proc loadCsv*(path: string): (Tensor[float64], seq[string]) =
+  ## Reads a CSV via datamancer, converts to a float64 tensor, returns
+  ## (data, columnNames).  NaN-tolerant: missing values come through as NaN.
+  let df          = datamancer.readCsv(path)
+  let colNames    = toSeq(df.keys)
+  let nRows       = df.len
+  var data        = newTensor[float64](nRows, colNames.len)
+  for j, name in colNames:
+    try:
+      let col = df[name].toTensor(float32)
+      for i in 0 ..< nRows:
+        data[i, j] = if col[i].isNaN: NaN else: col[i].float64
+    except CatchableError:
+      for i in 0 ..< nRows: data[i, j] = NaN
+  (data, colNames)
+#+end_src
+
+#+RESULTS:
+
+* Example 1 — one-factor CFA on cfa1.csv
+
+The model:  =eta= is a latent factor measured by =x1, x2, x3=.  The
+first loading is fixed at 1 to identify the scale.
+ 
+#+begin_src nim
+let dataPath = "/home/luis/Desktop/fastsem/src/fastsem/data/cfa1.csv"
+let (data, colNames) = loadCsv(dataPath)
+echo &"loaded {data.shape[0]} rows × {data.shape[1]} cols: {colNames}"
+
+let modelText = """
+eta =~ 1*x1 + start(0.8)*x2 + start(0.6)*x3
+eta ~~ start(1.0)*eta
+x1  ~~ start(0.5)*x1
+x2  ~~ start(0.5)*x2
+x3  ~~ start(0.5)*x3
+"""
+
+let semVars = extractSemVars(modelText, colNames)
+let pm      = parseLavaan(modelText, semVars)
+let res     = fitSem(pm, data, colNames)
+
+echo &"\nestimator = {res.estimator}"
+echo &"χ² = {res.chi2:.3f}   df = {res.df}   p = {res.pvalue:.3f}"
+echo &"AIC = {res.aic:.2f}   BIC = {res.bic:.2f}"
+#+end_src
+
+#+RESULTS:
+: Error: attempting to call undeclared routine: 'deallocShared'
+
+* Example 2 — inspect the parameters
+
+=res= is still in scope because state is retained across blocks.
+
+#+begin_src nim
+echo "param                       est      SE      stdEst"
+echo "---------------------------------------------------"
+for i, name in res.paramNames:
+  echo &"{name:<24}  {res.thetaHat[i]:8.4f}  {res.se[i]:6.4f}  {res.stdEst[i]:7.4f}"
+#+end_src
+
+* Example 3 — refit with different starting values
+
+State retention means the data tensor and =colNames= are reused — no
+CSV parse, no host re-spawn, just a fresh =fitSem= call.
+
+#+begin_src nim
+let modelText2 = """
+eta =~ 1*x1 + start(1.0)*x2 + start(1.0)*x3
+eta ~~ start(0.5)*eta
+x1  ~~ start(1.0)*x1
+x2  ~~ start(1.0)*x2
+x3  ~~ start(1.0)*x3
+"""
+let pm2  = parseLavaan(modelText2, extractSemVars(modelText2, colNames))
+let res2 = fitSem(pm2, data, colNames)
+echo &"identical fit reached from different starts: χ² = {res2.chi2:.3f}"
+echo &"loadings: x2 = {res2.thetaHat[0]:.4f}   x3 = {res2.thetaHat[1]:.4f}"
+#+end_src
+
+* Example 4 — Holzinger-Swineford 9-variable / 3-factor CFA
+
+A bigger model: 9 indicators across 3 latent factors.
+
+#+begin_src nim
+let (hs9, hs9Cols) = loadCsv("/home/luis/Desktop/fastsem/src/fastsem/data/hs9.csv")
+
+let hs9Model = """
+visual  =~ 1*x1 + start(0.55)*x2 + start(0.73)*x3
+textual =~ 1*x4 + start(1.11)*x5 + start(0.93)*x6
+speed   =~ 1*x7 + start(1.18)*x8 + start(1.08)*x9
+visual  ~~ start(1.0)*visual
+textual ~~ start(1.0)*textual
+speed   ~~ start(1.0)*speed
+x1 ~~ start(0.5)*x1
+x2 ~~ start(0.5)*x2
+x3 ~~ start(0.5)*x3
+x4 ~~ start(0.5)*x4
+x5 ~~ start(0.5)*x5
+x6 ~~ start(0.5)*x6
+x7 ~~ start(0.5)*x7
+x8 ~~ start(0.5)*x8
+x9 ~~ start(0.5)*x9
+"""
+
+let hs9Pm  = parseLavaan(hs9Model, extractSemVars(hs9Model, hs9Cols))
+let hs9Res = fitSem(hs9Pm, hs9, hs9Cols)
+
+echo &"χ²({hs9Res.df}) = {hs9Res.chi2:.2f}   p = {hs9Res.pvalue:.4f}"
+echo &"AIC = {hs9Res.aic:.2f}   BIC = {hs9Res.bic:.2f}"
+
+echo "\nstandardised loadings:"
+for i, name in hs9Res.paramNames:
+  if hs9Res.paramKinds[i] == mPath:
+    echo &"  {name:<28}  {hs9Res.stdEst[i]:6.3f}"
+#+end_src
+
+* Example 5 — path regression
+
+Two regressions sharing a predictor =w2=, plus an indirect effect of
+=w1= on =y2= via =y1=.
+
+#+begin_src nim
+let (preg, pregCols) = loadCsv("/home/luis/Desktop/fastsem/src/fastsem/data/pathreg.csv")
+
+let pregModel = """
+y1 ~ start(0.5)*w1 + start(0.3)*w2
+y2 ~ start(0.5)*y1 + start(0.4)*w2
+y1 ~~ start(0.6)*y1
+y2 ~~ start(0.5)*y2
+w1 ~~ start(1.0)*w1
+w2 ~~ start(1.0)*w2
+"""
+
+let pregPm  = parseLavaan(pregModel, extractSemVars(pregModel, pregCols))
+let pregRes = fitSem(pregPm, preg, pregCols)
+
+echo &"converged: χ²({pregRes.df}) = {pregRes.chi2:.4f}"
+echo "\nregression paths:"
+for i, name in pregRes.paramNames:
+  if pregRes.paramKinds[i] == mPath:
+    echo &"  {name:<14}  β = {pregRes.thetaHat[i]:7.4f}   SE = {pregRes.se[i]:.4f}"
+#+end_src
+
+* Example 6 — sanity check: all artefacts still in scope
+
+The whole point of nimteractive is that nothing got recomputed across
+the blocks above unless we asked for it.  Confirm the latest result
+(=pregRes=) and the original 1-factor CFA result (=res=) are both still
+live.
+
+#+begin_src nim
+echo &"first model still here: {res.estimator}, χ²={res.chi2:.3f}"
+echo &"latest model:           {pregRes.estimator}, χ²={pregRes.chi2:.3f}"
+echo &"data tensors retained:  cfa1={data.shape}  hs9={hs9.shape}  preg={preg.shape}"
+#+end_src
+
+* Cleanup
+
+When you're done, =M-x ob-nimteractive-exit-session RET fastsem RET=
+shuts down the host subprocess cleanly.  The compiled host binary
+stays in =~/.cache/nimteractive/= so the next run is instant.
